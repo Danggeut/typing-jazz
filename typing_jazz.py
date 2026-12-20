@@ -1,196 +1,257 @@
-"""타자 재즈 피아노: 어느 창에서 타자를 쳐도 재즈 화음에 맞는 소리가 납니다.
+"""타자 음악 연주기: 풀배열(104키) 키보드를 누르면 고른 장르의 음악이 나옵니다.
 
-입력한 글자는 저장하지도, 전송하지도 않습니다. 어떤 종류의 키인지만 보고 소리를 냅니다.
+입력한 글자는 저장하지도, 전송하지도 않습니다. 어떤 키인지만 보고 소리를 냅니다.
 """
 import argparse
-import random
-import threading
+import queue
+import sys
+import tkinter as tk
+from tkinter import messagebox, ttk
 
-import numpy as np
+import keymap
+import synth
 
-SR = 44100
-rng = np.random.default_rng(7)
+try:
+    from pynput import keyboard as pynput_keyboard
+except Exception:  # pynput가 없거나 입력 감지 권한이 없는 환경
+    pynput_keyboard = None
 
-# ii - V - I - vi 진행 (MIDI 번호): 베이스, 왼손 화음, 오른손 멜로디 음
-CHORDS = [
-    ("Dm9", 38, [53, 57, 60, 64], [62, 65, 69, 72, 74, 76, 77, 81]),
-    ("G13", 43, [53, 57, 59, 64], [62, 64, 67, 71, 74, 76, 79, 83]),
-    ("Cmaj9", 36, [52, 55, 59, 62], [64, 67, 71, 72, 74, 76, 79, 84]),
-    ("Am9", 45, [55, 59, 60, 64], [64, 67, 69, 71, 72, 76, 79, 81]),
-]
-NOTES_PER_CHORD = 12
-
-
-def hz(midi):
-    return 440.0 * 2 ** ((midi - 69) / 12)
+FONT = {"win32": "Malgun Gothic", "darwin": "Apple SD Gothic Neo"}.get(sys.platform, "Noto Sans CJK KR")
+BG, CARD, CARD_HI = "#14161c", "#1d2029", "#272b38"
+TEXT, DIM = "#e8eaf0", "#8a92a6"
+KEY_BG, KEY_SILENT, KEY_EDGE = "#262a36", "#1b1e27", "#323746"
 
 
-def lowpass(x, n):
-    return np.convolve(x, np.ones(n) / n, mode="same")
+class KeyboardView(tk.Canvas):
+    """풀배열 키보드 그림. 누른 키가 장르 색으로 켜집니다."""
+
+    UNIT = 36
+
+    def __init__(self, parent):
+        u = self.UNIT
+        super().__init__(parent, width=int(keymap.LAYOUT_WIDTH * u) + 4,
+                         height=int(keymap.LAYOUT_HEIGHT * u) + 4, bg=BG, highlightthickness=0)
+        self.items = {}
+        for kid, text, x, y, w, h in keymap.layout():
+            silent = kid in keymap.MODIFIERS
+            rect = self.create_rectangle(x * u + 3, y * u + 3, (x + w) * u - 1, (y + h) * u - 1,
+                                         fill=KEY_SILENT if silent else KEY_BG, outline=KEY_EDGE)
+            txt = self.create_text((x + w / 2) * u + 1, (y + h / 2) * u + 1, text=text,
+                                   fill=DIM, font=(FONT, 8))
+            self.items[kid] = (rect, txt, KEY_SILENT if silent else KEY_BG)
+
+    def light(self, kid, color):
+        if kid in self.items:
+            rect, txt, _ = self.items[kid]
+            self.itemconfig(rect, fill=color)
+            self.itemconfig(txt, fill=BG)
+
+    def unlight(self, kid):
+        if kid in self.items:
+            rect, txt, base = self.items[kid]
+            self.itemconfig(rect, fill=base)
+            self.itemconfig(txt, fill=DIM)
 
 
-def timeline(sec):
-    return np.arange(int(SR * sec)) / SR
+class App:
+    def __init__(self, root, stream_factory, genre=0, use_global=True):
+        self.root = root
+        self.band = synth.Band()
+        self.events = queue.Queue()  # 다른 스레드(키 감지) → 화면 갱신
+        self.held = set()
+        self.listener = None
+        self.accent = synth.GENRES[genre]["color"]
+        self.selected = genre
+        self.cards = []
 
+        root.title("타자 음악 연주기")
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        self.build_ui(use_global and pynput_keyboard is not None)
 
-def finish(x, peak):
-    fade = int(SR * 0.03)
-    x[:int(SR * 0.004)] *= np.linspace(0, 1, int(SR * 0.004))
-    x[-fade:] *= np.linspace(1, 0, fade)
-    return (x / np.max(np.abs(x)) * peak).astype(np.float32)
+        self.stream = stream_factory(self.band.render)
+        self.stream.start()
+        self.select(genre)
+        if self.global_var.get():
+            self.start_global()
 
+        root.bind("<KeyPress>", self.on_tk_press)
+        root.bind("<KeyRelease>", self.on_tk_release)
+        root.bind("<FocusOut>", lambda e: self.held.clear())
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.after(15, self.pump)
 
-def piano(midi, sec=1.6, peak=0.22):
-    """부드러운 일렉트릭 피아노 (Lo-Fi 톤)"""
-    t = timeline(sec)
-    f = hz(midi)
-    wobble = 0.0015 * np.sin(2 * np.pi * 4.5 * t)
-    phase = 2 * np.pi * f * (t + wobble / (2 * np.pi * 4.5))
-    mod = 1.2 * np.exp(-t * 6) * np.sin(phase)
-    x = np.sin(phase + mod) + 0.25 * np.sin(2 * phase) * np.exp(-t * 4)
-    return finish(lowpass(x * np.exp(-t * 2.8), 6), peak)
+    # ── 화면 ───────────────────────────────────────────────────────────
+    def build_ui(self, global_default):
+        head = tk.Frame(self.root, bg=BG)
+        head.pack(fill="x", padx=18, pady=(16, 6))
+        tk.Label(head, text="타자 음악 연주기", bg=BG, fg=TEXT, font=(FONT, 18, "bold")).pack(side="left")
+        self.status = tk.Label(head, text="", bg=BG, fg=DIM, font=(FONT, 10))
+        self.status.pack(side="right")
+        self.chord_label = tk.Label(head, text="", bg=BG, fg=self.accent, font=(FONT, 16, "bold"), width=8)
+        self.chord_label.pack(side="right", padx=(0, 14))
 
+        grid = tk.Frame(self.root, bg=BG)
+        grid.pack(fill="x", padx=14, pady=4)
+        for c in range(4):
+            grid.columnconfigure(c, weight=1, uniform="genre")
+        for i, g in enumerate(synth.GENRES):
+            card = tk.Frame(grid, bg=CARD, highlightthickness=2, highlightbackground=CARD, cursor="hand2")
+            card.grid(row=i // 4, column=i % 4, padx=4, pady=4, sticky="nsew")
+            bar = tk.Frame(card, bg=g["color"], width=6)
+            bar.pack(side="left", fill="y")
+            body = tk.Frame(card, bg=CARD)
+            body.pack(side="left", padx=10, pady=8, fill="x", expand=True)
+            title = tk.Label(body, text=g["name"], bg=CARD, fg=TEXT, font=(FONT, 13, "bold"), anchor="w")
+            sub = tk.Label(body, text=g["en"], bg=CARD, fg=g["color"], font=(FONT, 9), anchor="w")
+            desc = tk.Label(body, text=g["desc"], bg=CARD, fg=DIM, font=(FONT, 9), anchor="w")
+            for w in (title, sub, desc):
+                w.pack(anchor="w")
+            for w in (card, bar, body, title, sub, desc):
+                w.bind("<Button-1>", lambda e, i=i: self.select(i))
+            self.cards.append((card, [body, title, sub, desc]))
 
-def strings(midi, sec=1.4, peak=0.2):
-    """오케스트라 현악기 느낌"""
-    t = timeline(sec)
-    x = np.zeros_like(t)
-    for detune in (0.996, 1.0, 1.004):
-        for k in range(1, 8):
-            x += np.sin(2 * np.pi * hz(midi) * detune * k * t) / k
-    env = np.minimum(t / 0.08, 1) * np.exp(-t * 2)
-    return finish(lowpass(x * env, 8), peak)
+        bar = tk.Frame(self.root, bg=BG)
+        bar.pack(fill="x", padx=18, pady=(8, 2))
+        tk.Label(bar, text="음량", bg=BG, fg=DIM, font=(FONT, 10)).pack(side="left")
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("Vol.Horizontal.TScale", background=TEXT, troughcolor=CARD, bordercolor=BG,
+                        lightcolor=TEXT, darkcolor=TEXT, focuscolor=BG)
+        self.vol = ttk.Scale(bar, from_=0, to=100, orient="horizontal", length=180,
+                             style="Vol.Horizontal.TScale", takefocus=0, command=self.on_volume)
+        self.vol.set(70)
+        self.on_volume(70)
+        self.vol.pack(side="left", padx=8)
+        self.mute_var = tk.BooleanVar(value=False)
+        self.global_var = tk.BooleanVar(value=global_default)
+        for text, var, cmd in (("음소거 (Ctrl+Alt+M)", self.mute_var, self.on_mute),
+                               ("다른 창에서도 연주", self.global_var, self.on_global)):
+            cb = tk.Checkbutton(bar, text=text, variable=var, command=cmd, bg=BG, fg=TEXT,
+                                selectcolor=CARD, activebackground=BG, activeforeground=TEXT,
+                                font=(FONT, 10), takefocus=0, highlightthickness=0)
+            cb.pack(side="left", padx=10)
+            if var is self.global_var and pynput_keyboard is None:
+                cb.configure(state="disabled", text="다른 창에서도 연주 (pynput 필요)")
+        self.keyboard = KeyboardView(self.root)
+        self.keyboard.pack(padx=14, pady=(8, 4))
+        tk.Label(self.root, bg=BG, fg=DIM, font=(FONT, 9), justify="center",
+                 text="글자·숫자·숫자패드 = 음 (위치가 높을수록 높은 음)   Space = 화음   Enter/Tab/Esc/Backspace = 드럼\n"
+                      "방향키 = 아르페지오   F1~F12 = 반짝이는 높은 음   입력한 글자는 저장하거나 전송하지 않습니다."
+                 ).pack(pady=(2, 14))
 
+    def select(self, i):
+        self.selected = i
+        g = synth.GENRES[i]
+        self.accent = g["color"]
+        for n, (card, kids) in enumerate(self.cards):
+            on = n == i
+            card.configure(highlightbackground=g["color"] if on else CARD, bg=CARD_HI if on else CARD)
+            for w in kids:
+                w.configure(bg=CARD_HI if on else CARD)
+        self.chord_label.configure(fg=self.accent)
+        self.status.configure(text="소리 준비 중…", fg=self.accent)
+        self.band.load(i, lambda idx: self.events.put(("ready", idx)))
+        self.root.focus_set()
 
-def cymbal():
-    t = timeline(1.8)
-    noise = rng.standard_normal(t.size)
-    noise = noise - lowpass(noise, 8)
-    return finish(noise * np.exp(-t * 2.6), 0.35)
+    def on_volume(self, value):
+        self.band.volume = float(value) / 100 * 1.4
 
+    def on_mute(self):
+        self.band.muted = self.mute_var.get()
+        self.status.configure(text="음소거" if self.band.muted else "연주 중", fg=DIM)
 
-def cannon():
-    t = timeline(1.5)
-    boom = np.sin(2 * np.pi * (38 * t + 9 * (1 - np.exp(-t * 14)))) * np.exp(-t * 3.5)
-    blast = lowpass(rng.standard_normal(t.size), 40) * np.exp(-t * 7) * 3
-    return finish(boom + blast, 0.7)
-
-
-def brush():
-    t = timeline(0.14)
-    noise = lowpass(rng.standard_normal(t.size), 4)
-    return finish(noise * np.exp(-t * 30), 0.12)
-
-
-class Band:
-    """미리 만든 소리를 겹쳐 재생하고, 화음 진행을 관리합니다."""
-
-    def __init__(self, instrument="piano", enter="cymbal"):
-        make = piano if instrument == "piano" else strings
-        midis = {m for _, bass, left, right in CHORDS for m in [bass, *left, *right]}
-        self.notes = {m: make(m) for m in midis}
-        self.enter_sound = cymbal() if enter == "cymbal" else cannon()
-        self.brush = brush()
-        self.voices = []
-        self.lock = threading.Lock()
-        self.count = 0
-        self.position = 3
-        self.muted = False
-
-    def add(self, sound, gain=1.0):
-        with self.lock:
-            self.voices.append([sound * gain, 0])
-            del self.voices[:-24]  # 빨리 쳐도 소리가 뭉개지지 않게 제한
-
-    def chord(self):
-        return CHORDS[(self.count // NOTES_PER_CHORD) % len(CHORDS)]
-
-    def key(self, kind):
-        if self.muted:
-            return
-        _, bass, left, right = self.chord()
-        if kind == "enter":
-            self.add(self.enter_sound)
-            self.add(self.notes[bass], 1.4)
-        elif kind == "space":
-            for midi in left:
-                self.add(self.notes[midi], 0.45)
-            self.add(self.notes[bass], 0.8)
-        elif kind == "back":
-            self.add(self.brush)
+    def on_global(self):
+        if self.global_var.get():
+            self.start_global()
         else:
-            if self.count % NOTES_PER_CHORD == 0:
-                self.add(self.notes[bass], 0.9)
-            # 옆 음으로 걸어가듯 움직여야 멜로디처럼 들림
-            self.position += random.choice([-2, -1, -1, 1, 1, 2])
-            if not 0 <= self.position < len(right):
-                self.position = random.randrange(2, 6)
-            self.add(self.notes[right[self.position]], random.uniform(0.7, 1.0))
-            self.count += 1
+            self.stop_global()
+        self.root.focus_set()
 
-    def render(self, out, frames, *_):
-        mix = np.zeros(frames, dtype=np.float32)
-        with self.lock:
-            for voice in self.voices:
-                sound, pos = voice
-                chunk = sound[pos:pos + frames]
-                mix[:chunk.size] += chunk
-                voice[1] = pos + frames
-            self.voices = [v for v in self.voices if v[1] < v[0].size]
-        out[:, 0] = np.tanh(mix)
+    # ── 키 입력 ────────────────────────────────────────────────────────
+    def start_global(self):
+        if self.listener is None and pynput_keyboard is not None:
+            self.listener = pynput_keyboard.Listener(
+                on_press=lambda k: self.key_down(keymap.from_pynput(k)),
+                on_release=lambda k: self.key_up(keymap.from_pynput(k)))
+            self.listener.start()
+
+    def stop_global(self):
+        if self.listener is not None:
+            self.listener.stop()
+            self.listener = None
+        self.held.clear()
+
+    def on_tk_press(self, event):
+        if self.listener is None:  # 전역 감지 중에는 같은 키가 두 번 울리지 않게 무시
+            self.key_down(keymap.from_tk(event))
+
+    def on_tk_release(self, event):
+        if self.listener is None:
+            self.key_up(keymap.from_tk(event))
+
+    def key_down(self, name):
+        if name is None or name in self.held:  # 꾹 누를 때 반복 재생 방지
+            return
+        self.held.add(name)
+        self.events.put(("down", name))
+        if name == "m" and {"ctrl", "alt"} <= self.held:
+            self.events.put(("toggle_mute", None))
+        elif not (self.held & keymap.SHORTCUT_MODS) or name in keymap.MODIFIERS:
+            self.band.key(name)  # Ctrl+C 같은 단축키는 조용히
+
+    def key_up(self, name):
+        self.held.discard(name)
+        self.events.put(("up", name))
+
+    # ── 화면 갱신 (메인 스레드) ────────────────────────────────────────
+    def pump(self):
+        try:
+            while True:
+                kind, value = self.events.get_nowait()
+                if kind == "down":
+                    self.keyboard.light(value, self.accent)
+                elif kind == "up":
+                    self.keyboard.unlight(value)
+                elif kind == "toggle_mute":
+                    self.mute_var.set(not self.mute_var.get())
+                    self.on_mute()
+                elif kind == "ready" and value == self.selected:
+                    self.status.configure(text="연주 중", fg=DIM)
+        except queue.Empty:
+            pass
+        self.chord_label.configure(text=self.band.chord_name())
+        self.root.after(15, self.pump)
+
+    def close(self):
+        self.stop_global()
+        try:
+            self.stream.stop()
+            self.stream.close()
+        finally:
+            self.root.destroy()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="타자 재즈 피아노")
-    parser.add_argument("--instrument", choices=["piano", "strings"], default="piano")
-    parser.add_argument("--enter", choices=["cymbal", "cannon"], default="cymbal")
+    parser = argparse.ArgumentParser(description="타자 음악 연주기")
+    parser.add_argument("--genre", choices=[g["id"] for g in synth.GENRES], default="jazz")
+    parser.add_argument("--local", action="store_true", help="이 창이 선택됐을 때만 연주 (전역 감지 끄기)")
     args = parser.parse_args()
 
-    import sounddevice as sd
-    from pynput import keyboard
+    try:
+        import sounddevice as sd
+    except Exception as exc:  # PortAudio 없음 등
+        messagebox.showerror("오디오 오류", f"sounddevice를 불러오지 못했습니다.\n{exc}")
+        return
 
-    print("소리 준비 중…")
-    band = Band(args.instrument, args.enter)
-    held = set()
-    silent = {
-        keyboard.Key.shift, keyboard.Key.shift_r, keyboard.Key.ctrl, keyboard.Key.ctrl_l,
-        keyboard.Key.ctrl_r, keyboard.Key.alt, keyboard.Key.alt_l, keyboard.Key.alt_r,
-        keyboard.Key.cmd, keyboard.Key.cmd_r, keyboard.Key.caps_lock,
-    }
+    def make_stream(callback):
+        return sd.OutputStream(samplerate=synth.SR, channels=1, dtype="float32",
+                               latency="low", callback=callback)
 
-    def key_id(key):
-        # Shift를 먼저 떼면 문자가 달라지므로 물리 키 번호로 구분
-        vk = getattr(getattr(key, "value", key), "vk", None)
-        return key if vk is None else vk
-
-    def on_press(key):
-        if key_id(key) in held:  # 꾹 누를 때 반복 재생 방지
-            return
-        held.add(key_id(key))
-        if key in silent:
-            return
-        kinds = {keyboard.Key.enter: "enter", keyboard.Key.space: "space",
-                 keyboard.Key.backspace: "back"}
-        band.key(kinds.get(key, "note"))
-
-    def on_release(key):
-        held.discard(key_id(key))
-
-    def toggle():
-        band.muted = not band.muted
-        print("음소거" if band.muted else "연주 중")
-
-    hotkey = keyboard.GlobalHotKeys({"<ctrl>+<alt>+m": toggle})
-    hotkey.start()
-    with sd.OutputStream(samplerate=SR, channels=1, dtype="float32",
-                         latency="low", callback=band.render):
-        with keyboard.Listener(on_press=on_press, on_release=on_release) as listener:
-            print("연주 중. 아무 창에서나 타자를 쳐 보세요. 음소거 Ctrl+Alt+M, 종료 Ctrl+C")
-            try:
-                while listener.is_alive():
-                    listener.join(0.5)
-            except KeyboardInterrupt:
-                print("\n종료")
+    root = tk.Tk()
+    genre = [g["id"] for g in synth.GENRES].index(args.genre)
+    App(root, make_stream, genre, use_global=not args.local)
+    root.mainloop()
 
 
 if __name__ == "__main__":
